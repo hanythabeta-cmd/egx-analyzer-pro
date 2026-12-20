@@ -324,6 +324,49 @@ def calculate_rsi(series, period=14):
     rs = avg_gain / avg_loss
     return 100 - (100 / (1 + rs))
 
+DEFAULT_FEES = {
+    "broker_pct": 0.1,     # عمولة الوسيط %
+    "broker_fixed": 2.0,   # جنيه لكل أمر
+    "egx_pct": 0.01,       # البورصة
+    "mcdr_pct": 0.01,      # المقاصة والإيداع
+    "fra_pct": 0.005,      # الرقابة المالية
+    "fra_min": 1.0,        # حد أدنى للرقابة
+    "ins_pct": 0.005,      # تأمين المخاطر
+    "stamp_pct": 0.025,    # الدمغة (نفس الجلسة)
+    "spread_piasters": 2.0,  # فرق السعر بين الشراء والبيع (قرش للسهم)
+}
+
+def side_cost(notional, fees):
+    """تكلفة جانب واحد (شراء أو بيع) بالجنيه."""
+    if notional <= 0:
+        return 0.0
+    pct = (fees["broker_pct"] + fees["egx_pct"] + fees["mcdr_pct"]
+           + fees["fra_pct"] + fees["ins_pct"] + fees["stamp_pct"]) / 100.0
+    fra_topup = max(0.0, fees["fra_min"] - notional * fees["fra_pct"] / 100.0)
+    return notional * pct + fra_topup + fees["broker_fixed"]
+
+def round_trip_cost(notional, fees, price=0.0):
+    """تكلفة ذهاب وعودة: عمولات الجانبين + فرق السعر (سبريد) على عدد الأسهم."""
+    cost = 2.0 * side_cost(notional, fees)
+    if price and price > 0 and notional > 0:
+        shares = notional / price
+        cost += shares * fees.get("spread_piasters", 0.0) / 100.0
+    return cost
+
+def breakeven_move(price, notional, fees):
+    """أقل حركة في سعر السهم (جنيه) تغطي التكلفة ذهاب وعودة."""
+    if notional <= 0 or price <= 0:
+        return 0.0
+    return round_trip_cost(notional, fees, price) * price / notional
+
+def position_size(capital, risk_pct, median_value, price):
+    """قيمة الصفقة: رأس المال × النسبة، بحد أقصى 5% من متوسط قيمة التداول."""
+    want = capital * risk_pct / 100.0
+    if median_value and median_value > 0:
+        want = min(want, 0.05 * median_value)
+    shares = int(want // price) if price > 0 else 0
+    return shares, shares * price
+
 @st.cache_data(ttl=900)
 def fetch_all_stocks_parallel(tickers_dict, timeframe_choice="Daily"):
     results = {}
@@ -361,7 +404,7 @@ def fetch_all_stocks_parallel(tickers_dict, timeframe_choice="Daily"):
             df_intraday = df_intraday.copy()
             df_intraday['RSI'] = calculate_rsi(df_intraday['Close'], 14)
             df_intraday['EMA20'] = df_intraday['Close'].ewm(span=20, adjust=False).mean()
-            df_intraday['Vol_Avg10'] = df_intraday['Volume'].rolling(window=10).mean()
+            df_intraday['Vol_Avg10'] = df_intraday['Volume'].rolling(window=10).mean().shift(1)
             return ticker, (name, df_intraday, df_daily, source_used, fell_back)
 
         return ticker, None
@@ -438,6 +481,21 @@ else:
     </div>
     """, unsafe_allow_html=True)
 
+with st.sidebar.expander("💸 رأس المال والتكلفة", expanded=True):
+    capital = st.number_input("رأس المال (جنيه):", min_value=1000, value=10000, step=1000)
+    risk_pct = st.number_input("نسبة رأس المال في الصفقة %:", min_value=1, max_value=100, value=100, step=5)
+    st.caption("عمولة الوسيط + رسوم البورصة والمقاصة والرقابة والتأمين + الدمغة. عدّلها لعمولة وسيطك.")
+    f_broker = st.number_input("عمولة الوسيط %:", min_value=0.0, value=0.1, step=0.01, format="%.3f")
+    f_fixed = st.number_input("ثابت لكل أمر (جنيه):", min_value=0.0, value=2.0, step=1.0)
+    f_stamp = st.number_input("الدمغة % (نفس الجلسة):", min_value=0.0, value=0.025, step=0.005, format="%.3f")
+    f_spread = st.number_input("فرق السعر شراء/بيع (قرش):", min_value=0.0, value=2.0, step=0.5)
+
+FEES = dict(DEFAULT_FEES)
+FEES["broker_pct"] = float(f_broker)
+FEES["broker_fixed"] = float(f_fixed)
+FEES["stamp_pct"] = float(f_stamp)
+FEES["spread_piasters"] = float(f_spread)
+
 custom_ticker = st.sidebar.text_input(
     "🔍 بحث سريع عن أي سهم إضافي:",
     placeholder="اكتب رمز السهم واضغط Enter..."
@@ -506,6 +564,15 @@ for ticker, (name, df_intra, df_day, src_used, _fell_back) in raw_market_data.it
 
         bo_time, bo_diff = get_breakout_info(df_intra, pivots["P"], pivots["R1"])
 
+        median_value = float((df_day["Close"] * df_day["Volume"]).tail(20).median() or 0.0)
+        target_lvl = pivots["R1"] if last_close < pivots["R1"] else pivots["R2"]
+        target_move = max(0.0, round(float(target_lvl) - last_close, 4))
+        shares_n, pos_value = position_size(capital, risk_pct, median_value, last_close)
+        rt_cost_n = round_trip_cost(pos_value, FEES, last_close)
+        net_target_n = shares_n * target_move - rt_cost_n
+        be_move_n = breakeven_move(last_close, pos_value, FEES)
+        zero_vol = vol_curr <= 0
+
         summary_list.append({
             "الرمز": ticker.replace(".CA", ""),
             "اسم الشركة": name,
@@ -524,10 +591,23 @@ for ticker, (name, df_intra, df_day, src_used, _fell_back) in raw_market_data.it
             "توقيت الشمعة": last_bar_time,
             "توقيت الاختراق": bo_time,
             "منذ الاختراق": bo_diff,
+            "حركة الهدف (قرش)": round(target_move * 100, 1),
+            "الأسهم": shares_n,
+            "قيمة الصفقة": round(pos_value),
+            "التعادل (قرش)": round(be_move_n * 100, 1),
+            "صافي الهدف (جنيه)": round(net_target_n, 1),
+            "يغطي التكلفة": "✅" if net_target_n > 0 else "❌",
+            "حجم اليوم": "⚠️ صفر" if zero_vol else "",
             "ticker_full": ticker
         })
 
 df_summary = pd.DataFrame(summary_list)
+
+_COL_ORDER = ["الرمز", "اسم الشركة", "آخر سعر", "صافي الهدف (جنيه)", "يغطي التكلفة", "حجم اليوم", "حركة الهدف (قرش)",
+              "الأسهم", "قيمة الصفقة", "التغير %", "الاتجاه", "حجم التداول", "RSI", "الإشارة الفنية",
+              "الهدف R1 %", "التعادل (قرش)", "S3", "S2", "S1", "Pivot", "R1", "R2", "R3",
+              "نسبة السيولة", "البعد عن الارتكاز %", "توقيت الشمعة", "توقيت الاختراق", "منذ الاختراق", "ticker_full"]
+df_summary = df_summary[[c for c in _COL_ORDER if c in df_summary.columns]]
 
 if df_summary.empty:
     st.error("تعذر تحميل البيانات. تأكد من الاتصال بالإنترنت والمحاولة مرة أخرى.")
@@ -633,6 +713,26 @@ with tab1:
     c4.metric("المقاومة R2", f"{row['R2']}")
     c5.metric("الدعم S1", f"{row['S1']}")
     c6.metric("حجم التداول", f"{row['نسبة السيولة']}x", "مقارنة بالمتوسط")
+
+    _pos = float(row["قيمة الصفقة"])
+    _sh = int(row["الأسهم"])
+    _rt = round_trip_cost(_pos, FEES, float(row["آخر سعر"]))
+    _be = float(row["التعادل (قرش)"])
+    _net = float(row["صافي الهدف (جنيه)"])
+    cc1, cc2, cc3, cc4 = st.columns(4)
+    cc1.metric("قيمة الصفقة", f"{_pos:,.0f} EGP", f"{_sh:,} سهم", delta_color="off")
+    cc2.metric("تكلفة ذهاب وعودة", f"{_rt:,.1f} EGP", f"{(round(_rt / _pos * 100, 2) if _pos else 0)}%", delta_color="off")
+    cc3.metric("حركة التعادل", f"{_be:,.1f} قرش", "أقل من كده خسارة", delta_color="off")
+    cc4.metric("صافي الهدف R1/R2", f"{_net:,.0f} EGP",
+               "يغطي التكلفة" if _net > 0 else "أقل من التكلفة",
+               delta_color="normal" if _net > 0 else "inverse")
+    st.caption(
+        f"التكلفة على {FEES['broker_pct']}% عمولة + {FEES['broker_fixed']:.0f} ج لكل أمر + رسوم البورصة والمقاصة "
+        f"والرقابة والتأمين + دمغة {FEES['stamp_pct']}%. قيمة الصفقة محدودة بـ 5% من متوسط قيمة التداول اليومي. "
+        f"عدّل الأرقام من الشريط الجانبي."
+    )
+    if _net <= 0:
+        st.warning("⚠️ الهدف على السهم ده مش بيغطي تكلفة الصفقة — الحركة المطلوبة أكبر من المسافة للهدف.")
 
     fig = make_subplots(
         rows=3, cols=1, shared_xaxes=True, 
@@ -789,6 +889,17 @@ with tab2:
         
         st.caption(f"💰 **تقدير السهم الواحد:** المكسب المتوقع: **+{gain_egp} EGP** (+{gain_pct}%) &nbsp;|&nbsp; الخسارة المحتملة: **-{loss_egp} EGP** (-{loss_pct}%)")
 
+        _qty = int((capital * risk_pct / 100.0) // q_entry) if q_entry > 0 else 0
+        _notional = _qty * q_entry
+        _rt_t0 = round_trip_cost(_notional, FEES, q_entry)
+        _net_t0 = _qty * (q_target - q_entry) - _rt_t0
+        _be_t0 = breakeven_move(q_entry, _notional, FEES) * 100
+        st.caption(
+            f"🧾 على **{_qty:,}** سهم (صفقة {_notional:,.0f} ج): التكلفة **{_rt_t0:,.1f} ج** — "
+            f"التعادل عند **{_be_t0:,.1f} قرش** — الصافي عند الهدف **{_net_t0:,.0f} ج**"
+            + ("" if _net_t0 > 0 else " ⚠️ الهدف أصغر من التكلفة")
+        )
+
         q4.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
         if q4.button(f"💾 حفظ صفقة {selected_short}", type="primary", width="stretch"):
             if q_target > q_entry and q_sl < q_entry:
@@ -799,14 +910,22 @@ with tab2:
 
     st.markdown("---")
     st.markdown("### 1️⃣ أفضل الخيارات الفنية (T+0) — استراتيجية الاختراق والزخم (Breakout & Momentum)")
-    t0_momentum_df = df_summary[
+    base_momentum = df_summary[
         (df_summary["الاتجاه"] == "صاعد 🟢") &
         (df_summary["نسبة السيولة"] >= 1.0) &
         (df_summary["RSI"] < 68)
+    ]
+    t0_momentum_df = base_momentum[
+        (base_momentum["صافي الهدف (جنيه)"] > 0) & (base_momentum["حجم اليوم"] == "")
     ].sort_values(by="نسبة السيولة", ascending=False).head(6)
+    if len(base_momentum) > len(t0_momentum_df):
+        st.caption(f"استُبعد {len(base_momentum) - len(t0_momentum_df)} سهم: هدفهم أصغر من تكلفة الصفقة أو حجم تداولهم صفر.")
 
     if t0_momentum_df.empty:
-        st.info("لا توجد أسهم صاعدة بسيولة أعلى من المتوسط (1.0x) حالياً في هذه الجلسة.")
+        if len(base_momentum):
+            st.info("فيه أسهم صاعدة بسيولة كويسة، بس هدفها مش بيغطي تكلفة الصفقة — مش مناسبة للـT+0 بالعمولة الحالية.")
+        else:
+            st.info("لا توجد أسهم صاعدة بسيولة أعلى من المتوسط (1.0x) حالياً في هذه الجلسة.")
     else:
         mom_rows = []
         for _, m_row in t0_momentum_df.iterrows():
@@ -823,6 +942,8 @@ with tab2:
                 "الرمز": m_row["الرمز"],
                 "اسم الشركة": m_row["اسم الشركة"],
                 "آخر سعر": curr_p,
+                "صافي الهدف (جنيه)": m_row["صافي الهدف (جنيه)"],
+                "حركة الهدف (قرش)": m_row["حركة الهدف (قرش)"],
                 "توقيت شمعة الاختراق": m_row["توقيت الاختراق"],
                 "المدة من الاختراق": m_row["منذ الاختراق"],
                 "حجم التداول": m_row["حجم التداول"],
@@ -838,17 +959,25 @@ with tab2:
     st.markdown("---")
 
     st.markdown("### 2️⃣ أفضل الخيارات الفنية (T+0) — استراتيجية الارتداد الآمن من الارتكاز (Pivot Bounce)")
-    t0_bounce_df = df_summary[
+    base_bounce = df_summary[
         (df_summary["الاتجاه"] == "صاعد 🟢") &
         (df_summary["البعد عن الارتكاز %"] >= 0.0) &
         (df_summary["البعد عن الارتكاز %"] <= 2.2) &
         (df_summary["RSI"] >= 40) &
         (df_summary["RSI"] <= 62) &
         (df_summary["التغير %"] >= 0)
+    ]
+    t0_bounce_df = base_bounce[
+        (base_bounce["صافي الهدف (جنيه)"] > 0) & (base_bounce["حجم اليوم"] == "")
     ].sort_values(by="البعد عن الارتكاز %", ascending=True).head(6)
+    if len(base_bounce) > len(t0_bounce_df):
+        st.caption(f"استُبعد {len(base_bounce) - len(t0_bounce_df)} سهم: هدفهم أصغر من تكلفة الصفقة أو حجم تداولهم صفر.")
 
     if t0_bounce_df.empty:
-        st.info("لا توجد أسهم قريبة من نقطة الارتكاز بشروط الأمان المثالية حالياً.")
+        if len(base_bounce):
+            st.info("فيه أسهم قريبة من الارتكاز، بس هدفها مش بيغطي تكلفة الصفقة — مش مناسبة للـT+0 بالعمولة الحالية.")
+        else:
+            st.info("لا توجد أسهم قريبة من نقطة الارتكاز بشروط الأمان المثالية حالياً.")
     else:
         bounce_rows = []
         for _, b_row in t0_bounce_df.iterrows():
@@ -865,6 +994,8 @@ with tab2:
                 "الرمز": b_row["الرمز"],
                 "اسم الشركة": b_row["اسم الشركة"],
                 "آخر سعر": curr_p,
+                "صافي الهدف (جنيه)": b_row["صافي الهدف (جنيه)"],
+                "حركة الهدف (قرش)": b_row["حركة الهدف (قرش)"],
                 "نقطة الارتكاز": b_row["Pivot"],
                 "البعد عن الارتكاز %": b_row["البعد عن الارتكاز %"],
                 "RSI": b_row["RSI"],
@@ -900,6 +1031,7 @@ with tab2:
                 "آخر سعر": a_row["آخر سعر"],
                 "حجم التداول": a_row["حجم التداول"],
                 "RSI": a_row["RSI"],
+                "حجم اليوم": a_row["حجم اليوم"],
                 "سبب التجنب في T+0": " + ".join(reasons)
             })
         avoid_df_clean = pd.DataFrame(avoid_rows).reset_index(drop=True)
@@ -923,7 +1055,8 @@ with tab3:
     filter_opt = col_f1.radio("تصفية حسب الاتجاه:", ["الكل", "صاعد 🟢", "هابط 🔴"], horizontal=True)
     vol_filter = col_f2.radio("تصفية حسب حجم التداول (Volume):", ["جميع الأحجام", "سيولة مرتفعة 🔥 / عالية 📈", "سيولة قليلة 📉"], horizontal=True)
     
-    table_df = df_summary.drop(columns=["ticker_full", "توقيت الشمعة", "نسبة السيولة", "البعد عن الارتكاز %", "توقيت الاختراق", "منذ الاختراق"]).reset_index(drop=True)
+    table_df = df_summary.drop(columns=["ticker_full", "توقيت الشمعة", "نسبة السيولة", "البعد عن الارتكاز %",
+                                       "توقيت الاختراق", "منذ الاختراق", "التعادل (قرش)"]).reset_index(drop=True)
     if filter_opt != "الكل":
         table_df = table_df[table_df["الاتجاه"] == filter_opt].reset_index(drop=True)
     if vol_filter == "سيولة مرتفعة 🔥 / عالية 📈":
