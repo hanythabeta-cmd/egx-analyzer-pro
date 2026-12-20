@@ -6,6 +6,13 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from zoneinfo import ZoneInfo
+
+CAIRO_TZ = ZoneInfo("Africa/Cairo")
+
+def now_local():
+    """The host runs on UTC; every clock shown in the app is Cairo wall time."""
+    return datetime.now(CAIRO_TZ).replace(tzinfo=None)
 import os
 
 # tvdatafeed is no longer installed: its GitHub repo is gone and there is no PyPI package.
@@ -225,7 +232,7 @@ def load_trades():
 def save_trade(ticker, name, entry, sl, target, strategy):
     df_t = load_trades()
     new_row = pd.DataFrame([{
-        "تاريخ الإضافة": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "تاريخ الإضافة": now_local().strftime("%Y-%m-%d %H:%M"),
         "الرمز": ticker,
         "اسم الشركة": name,
         "الاستراتيجية": strategy,
@@ -280,7 +287,7 @@ def get_breakout_info(df_intra, pivot_val, r1_val):
     if breakout_dt is not None:
         dt_clean = breakout_dt.tz_localize(None) if getattr(breakout_dt, "tzinfo", None) is not None else breakout_dt
         dt_str = dt_clean.strftime("%Y-%m-%d %H:%M")
-        diff_str = format_time_diff(dt_clean, datetime.now())
+        diff_str = format_time_diff(dt_clean, now_local())
         return dt_str, diff_str
         
     return "لم يتحقق اختراق", "-"
@@ -320,7 +327,7 @@ def calculate_rsi(series, period=14):
 @st.cache_data(ttl=900)
 def fetch_all_stocks_parallel(tickers_dict, timeframe_choice="Daily"):
     results = {}
-    fetch_time = datetime.now().strftime("%Y-%m-%d | %I:%M:%S %p")
+    fetch_time = now_local().strftime("%Y-%m-%d | %I:%M:%S %p")
     fallback_count = 0
 
     def fetch_single(item):
@@ -573,7 +580,7 @@ if timeframe_opt == "15m" and fallback_count:
     )
 
 try:
-    _bar_age_days = (datetime.now() - pd.to_datetime(latest_bar_dt)).days
+    _bar_age_days = (now_local() - pd.to_datetime(latest_bar_dt)).days
 except Exception:
     _bar_age_days = 0
 if _bar_age_days >= 3:
@@ -967,7 +974,7 @@ with tab5:
                             sym_imp = str(r_imp["الرمز"]).strip().upper().replace(".CA", "")
                             if not sym_imp or sym_imp == "NAN":
                                 continue
-                            dt_imp = str(r_imp["تاريخ الإضافة"]).strip() if "تاريخ الإضافة" in imp_df.columns and pd.notna(r_imp["تاريخ الإضافة"]) else datetime.now().strftime("%Y-%m-%d %H:%M")
+                            dt_imp = str(r_imp["تاريخ الإضافة"]).strip() if "تاريخ الإضافة" in imp_df.columns and pd.notna(r_imp["تاريخ الإضافة"]) else now_local().strftime("%Y-%m-%d %H:%M")
                             name_imp = str(r_imp["اسم الشركة"]).strip() if "اسم الشركة" in imp_df.columns and pd.notna(r_imp["اسم الشركة"]) else EGX_STOCKS.get(f"{sym_imp}.CA", sym_imp)
                             strat_imp = str(r_imp["الاستراتيجية"]).strip() if "الاستراتيجية" in imp_df.columns and pd.notna(r_imp["الاستراتيجية"]) else STRAT_BREAKOUT
                             entry_imp = round(float(r_imp["سعر الشراء"]), 2)
@@ -1109,7 +1116,7 @@ with tab5:
         col_btn1.download_button(
             label="📥 تحميل التقرير بصيغة Excel / CSV",
             data=csv_export,
-            file_name=f"EGX_Trades_Report_{datetime.now().strftime('%Y-%m-%d')}.csv",
+            file_name=f"EGX_Trades_Report_{now_local().strftime('%Y-%m-%d')}.csv",
             mime="text/csv"
         )
         if col_btn2.button("🗑️ مسح سجل الصفقات بالكامل"):
