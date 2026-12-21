@@ -484,11 +484,19 @@ else:
 with st.sidebar.expander("💸 رأس المال والتكلفة", expanded=True):
     capital = st.number_input("رأس المال (جنيه):", min_value=1000, value=10000, step=1000)
     risk_pct = st.number_input("نسبة رأس المال في الصفقة %:", min_value=1, max_value=100, value=100, step=5)
-    st.caption("عمولة الوسيط + رسوم البورصة والمقاصة والرقابة والتأمين + الدمغة. عدّلها لعمولة وسيطك.")
-    f_broker = st.number_input("عمولة الوسيط %:", min_value=0.0, value=0.1, step=0.01, format="%.3f")
-    f_fixed = st.number_input("ثابت لكل أمر (جنيه):", min_value=0.0, value=2.0, step=1.0)
-    f_stamp = st.number_input("الدمغة % (نفس الجلسة):", min_value=0.0, value=0.025, step=0.005, format="%.3f")
-    f_spread = st.number_input("فرق السعر شراء/بيع (قرش):", min_value=0.0, value=2.0, step=0.5)
+    st.caption("🔧 الأرقام دي **افتراضات** من جدول رسوم منشور، مش من حسابك عند وسيطك. "
+               "غيّرها بأرقام وسيطك الحقيقية قبل ما تعتمد على أي صفقة.")
+    f_broker = st.number_input("عمولة الوسيط % (افتراض):", min_value=0.0, value=0.1, step=0.01, format="%.3f")
+    f_fixed = st.number_input("ثابت لكل أمر — جنيه (افتراض):", min_value=0.0, value=2.0, step=1.0)
+    f_stamp = st.number_input("الدمغة % — نفس الجلسة (افتراض):", min_value=0.0, value=0.025, step=0.005, format="%.3f")
+    f_spread = st.number_input("فرق السعر شراء/بيع — قرش (افتراض):", min_value=0.0, value=2.0, step=0.5)
+    FEES_UNCONFIRMED = (
+        abs(float(f_broker) - DEFAULT_FEES["broker_pct"]) < 1e-9
+        and abs(float(f_fixed) - DEFAULT_FEES["broker_fixed"]) < 1e-9
+        and abs(float(f_stamp) - DEFAULT_FEES["stamp_pct"]) < 1e-9
+    )
+    if FEES_UNCONFIRMED:
+        st.caption("⚠️ لسه شغال على الأرقام الافتراضية — أي ✅ في الجداول يتحسب **مشروط** لحد ما تدخل أرقام وسيطك.")
 
 FEES = dict(DEFAULT_FEES)
 FEES["broker_pct"] = float(f_broker)
@@ -572,6 +580,13 @@ for ticker, (name, df_intra, df_day, src_used, _fell_back) in raw_market_data.it
         net_target_n = shares_n * target_move - rt_cost_n
         be_move_n = breakeven_move(last_close, pos_value, FEES)
         zero_vol = vol_curr <= 0
+        spread_cost_n = shares_n * FEES.get("spread_piasters", 0.0) / 100.0
+        if net_target_n <= 0:
+            cover_n = "❌"
+        elif FEES_UNCONFIRMED or net_target_n <= spread_cost_n:
+            cover_n = "⚠️ مشروط"
+        else:
+            cover_n = "✅"
 
         summary_list.append({
             "الرمز": ticker.replace(".CA", ""),
@@ -596,7 +611,7 @@ for ticker, (name, df_intra, df_day, src_used, _fell_back) in raw_market_data.it
             "قيمة الصفقة": round(pos_value),
             "التعادل (قرش)": round(be_move_n * 100, 1),
             "صافي الهدف (جنيه)": round(net_target_n, 1),
-            "يغطي التكلفة": "✅" if net_target_n > 0 else "❌",
+            "يغطي التكلفة": cover_n,
             "حجم اليوم": "⚠️ صفر" if zero_vol else "",
             "ticker_full": ticker
         })
@@ -664,12 +679,15 @@ try:
 except Exception:
     _bar_age_days = 0
 if _bar_age_days >= 3:
-    st.error(f"⚠️ آخر شمعة عند ياهو من {_bar_age_days} يوم — الأسعار المعروضة مش محدثة، راجعها قبل أي قرار.")
+    st.error(f"⚠️ آخر شمعة عند ياهو من {_bar_age_days} يوم — الأسعار المعروضة مش محدثة، راجعها قبل أي قرار. "
+             f"وكل الأرقام محسوبة على شمعة يومية مغلقة: دي مراجعة تكلفة تقديرية، مش إشارة دخول.")
 st.markdown(f"""
 <div class="timestamp-bar">
     📡 <strong>المصدر:</strong> {active_source} &nbsp;|&nbsp; 🕒 <strong>آخر سحب:</strong> <span dir="ltr">{last_update_time}</span> &nbsp;|&nbsp; 🕯️ <strong>آخر شمعة:</strong> <span dir="ltr">{latest_bar_dt}</span> &nbsp;|&nbsp; 📊 <strong>السهم المحدد:</strong> {selected_short}
 </div>
 """, unsafe_allow_html=True)
+st.caption("🔎 **البيانات يومية ومغلقة، مش لحظية.** أي هدف أو «تغطية تكلفة» في الصفحة دي حساب تقديري على آخر شمعة — "
+           "مش توصية ولا إشارة دخول حية. راجع السعر اللحظي عند وسيطك قبل أي صفقة.")
 
 hot_stocks = df_summary[(df_summary["نسبة السيولة"] >= 1.5) & (df_summary["الاتجاه"] == "صاعد 🟢")]
 if not hot_stocks.empty:
@@ -719,17 +737,20 @@ with tab1:
     _rt = round_trip_cost(_pos, FEES, float(row["آخر سعر"]))
     _be = float(row["التعادل (قرش)"])
     _net = float(row["صافي الهدف (جنيه)"])
+    _spread_cost = _sh * FEES.get("spread_piasters", 0.0) / 100.0
+    _cond = _net > 0 and (FEES_UNCONFIRMED or _net <= _spread_cost)
+    _cover_txt = "أقل من التكلفة" if _net <= 0 else ("مشروط بالافتراضات" if _cond else "يغطي التكلفة")
+    _cover_col = "inverse" if _net <= 0 else ("off" if _cond else "normal")
     cc1, cc2, cc3, cc4 = st.columns(4)
     cc1.metric("قيمة الصفقة", f"{_pos:,.0f} EGP", f"{_sh:,} سهم", delta_color="off")
     cc2.metric("تكلفة ذهاب وعودة", f"{_rt:,.1f} EGP", f"{(round(_rt / _pos * 100, 2) if _pos else 0)}%", delta_color="off")
     cc3.metric("حركة التعادل", f"{_be:,.1f} قرش", "أقل من كده خسارة", delta_color="off")
-    cc4.metric("صافي الهدف R1/R2", f"{_net:,.0f} EGP",
-               "يغطي التكلفة" if _net > 0 else "أقل من التكلفة",
-               delta_color="normal" if _net > 0 else "inverse")
+    cc4.metric("صافي الهدف R1/R2", f"{_net:,.0f} EGP", _cover_txt, delta_color=_cover_col)
     st.caption(
         f"التكلفة على {FEES['broker_pct']}% عمولة + {FEES['broker_fixed']:.0f} ج لكل أمر + رسوم البورصة والمقاصة "
         f"والرقابة والتأمين + دمغة {FEES['stamp_pct']}%. قيمة الصفقة محدودة بـ 5% من متوسط قيمة التداول اليومي. "
-        f"عدّل الأرقام من الشريط الجانبي."
+        f"عدّل الأرقام من الشريط الجانبي. «مشروط» معناها إن الهدف بيغطي التكلفة بالأرقام الافتراضية بس "
+        f"(سبريد أو رسوم لسه مش مؤكدة)، مش بأرقام وسيطك."
     )
     if _net <= 0:
         st.warning("⚠️ الهدف على السهم ده مش بيغطي تكلفة الصفقة — الحركة المطلوبة أكبر من المسافة للهدف.")
@@ -844,6 +865,9 @@ def render_interactive_table(df_to_show, table_key, styler_obj=None, strategy_la
 with tab2:
     st.subheader("⚡ رادار المضاربة اللحظية السريعة (T+0 Scalping Radar)")
     st.caption("💡 **تلميح:** عند الضغط على أي سهم في جدول **الاختراق والزخم** أو **الارتداد الآمن من الارتكاز**، يتم تحديد السهم واستراتيجيته تلقائياً في صندوق الحفظ بالأسفل (الأرقام محسوبة لسهم واحد).")
+    st.warning("⛔ **دي مش إشارات دخول.** كل الأرقام تحت محسوبة على شمعة يومية مغلقة، مش على سعر لحظي، "
+               "وهي مراجعة تكلفة تقديرية: بتقولك الصفقة بتغطي عمولة وسيطك المفترضة ولا لأ — مش إن السهم فرصة شراء دلوقتي. "
+               "✅ بيغطي التكلفة بأرقامك، ⚠️ مشروط بيغطيها على افتراضات (سبريد أو رسوم لسه مش مؤكدة)، ❌ مش بيغطيها.")
 
     active_t0_row = get_row_at(df_summary[df_summary["الرمز"] == selected_short], 0)
     current_strat = st.session_state.get("active_strategy", STRAT_BREAKOUT)
@@ -897,7 +921,9 @@ with tab2:
         st.caption(
             f"🧾 على **{_qty:,}** سهم (صفقة {_notional:,.0f} ج): التكلفة **{_rt_t0:,.1f} ج** — "
             f"التعادل عند **{_be_t0:,.1f} قرش** — الصافي عند الهدف **{_net_t0:,.0f} ج**"
-            + ("" if _net_t0 > 0 else " ⚠️ الهدف أصغر من التكلفة")
+            + (" ⚠️ الهدف أصغر من التكلفة" if _net_t0 <= 0 else
+               (" — ⚠️ مشروط بالافتراضات (سبريد/رسوم لسه مش مؤكدة)"
+                if (FEES_UNCONFIRMED or _net_t0 <= _qty * FEES.get("spread_piasters", 0.0) / 100.0) else ""))
         )
 
         q4.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
@@ -1049,6 +1075,7 @@ with tab2:
 
 with tab3:
     st.subheader(f"📋 رادار البورصة المصرية الشامل ({pivot_method} Pivots — {timeframe_opt})")
+    st.caption("🔎 الأرقام دي حساب تكلفة على شمعة يومية مغلقة، مش إشارة دخول. ✅ بيغطي التكلفة، ⚠️ مشروط بالافتراضات، ❌ مش بيغطيها.")
     st.caption("💡 **تلميح:** اضغط على أي صف في الجدول بالأسفل ليتم اختيار السهم تلقائياً في القائمة الجانبية وإلغاء أي تحديد سابق.")
     
     col_f1, col_f2 = st.columns(2)
