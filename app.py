@@ -7,6 +7,7 @@ from plotly.subplots import make_subplots
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from zoneinfo import ZoneInfo
+import math
 
 CAIRO_TZ = ZoneInfo("Africa/Cairo")
 
@@ -199,6 +200,34 @@ def get_row_at(df_obj, pos=0):
     _, row_data = next(target.iterrows())
     return row_data
 
+def _is_finite(val):
+    """رقم حقيقي؟ (مش None ولا NaN ولا inf)"""
+    try:
+        return bool(pd.notna(val)) and math.isfinite(float(val))
+    except (TypeError, ValueError):
+        return False
+
+def _drop_empty_bars(df_obj):
+    """يشيل الشموع اللي من غير أسعار.
+
+    ياهو بيرجّع شمعة فاضية (Open/High/Low/Close/Volume كلهم None) لليوم الحالي قبل
+    ما الجلسة تبدأ أو في يوم إجازة. الشمعة دي بتخلّي «آخر سعر» NaN، وكل الحسابات
+    اللي بعدها بتبقى NaN — فبنشيلها قبل أي حساب بدل ما نقع.
+    """
+    if df_obj is None or len(df_obj) == 0:
+        return df_obj
+    clean = df_obj.copy()
+    for col in ("Open", "High", "Low", "Close", "Volume"):
+        if col in clean.columns:
+            clean[col] = pd.to_numeric(clean[col], errors="coerce")
+    if "Volume" in clean.columns:
+        clean["Volume"] = clean["Volume"].fillna(0.0)
+    keep = pd.Series(True, index=clean.index)
+    for col in ("Close", "High", "Low"):
+        if col in clean.columns:
+            keep &= clean[col].apply(_is_finite)
+    return clean[keep]
+
 def get_first_item(seq, fallback=None):
     return next(iter(seq), fallback)
 
@@ -361,10 +390,14 @@ def breakeven_move(price, notional, fees):
 
 def position_size(capital, risk_pct, median_value, price):
     """قيمة الصفقة: رأس المال × النسبة، بحد أقصى 5% من متوسط قيمة التداول."""
+    if not _is_finite(price) or price <= 0:
+        return 0, 0.0
     want = capital * risk_pct / 100.0
-    if median_value and median_value > 0:
+    if _is_finite(median_value) and median_value > 0:
         want = min(want, 0.05 * median_value)
-    shares = int(want // price) if price > 0 else 0
+    if not _is_finite(want) or want <= 0:
+        return 0, 0.0
+    shares = int(want // price)
     return shares, shares * price
 
 @st.cache_data(ttl=900)
@@ -402,6 +435,10 @@ def fetch_all_stocks_parallel(tickers_dict, timeframe_choice="Daily"):
 
         if df_intraday is not None and df_daily is not None and len(df_intraday) >= 15 and len(df_daily) >= 2:
             df_intraday = df_intraday.copy()
+            # أي سعر راجع كنص أو فاضي يتحول NaN بدل ما يوقع الحساب كله
+            df_intraday['Close'] = pd.to_numeric(df_intraday['Close'], errors='coerce')
+            if 'Volume' in df_intraday.columns:
+                df_intraday['Volume'] = pd.to_numeric(df_intraday['Volume'], errors='coerce').fillna(0.0)
             df_intraday['RSI'] = calculate_rsi(df_intraday['Close'], 14)
             df_intraday['EMA20'] = df_intraday['Close'].ewm(span=20, adjust=False).mean()
             df_intraday['Vol_Avg10'] = df_intraday['Volume'].rolling(window=10).mean().shift(1)
@@ -528,24 +565,34 @@ summary_list = []
 hist_dict = {}
 active_source = "TradingView (15m)"
 
+skipped_tickers = []
+
 for ticker, (name, df_intra, df_day, src_used, _fell_back) in raw_market_data.items():
+    df_intra = _drop_empty_bars(df_intra)
+    df_day = _drop_empty_bars(df_day)
     if len(df_intra) >= 2 and len(df_day) >= 2:
-        active_source = src_used
-        hist_dict[ticker] = df_intra
-        
         prev_day = get_row_at(df_day, -2)
         curr_bar = get_row_at(df_intra, -1)
-        last_bar_time = df_intra.tail(1).index.strftime("%Y-%m-%d %H:%M").tolist().pop()
-        
-        pivots = calculate_pivots(prev_day['High'], prev_day['Low'], prev_day['Close'], pivot_method)
         last_close = round(float(curr_bar['Close']), 2)
-        change_pct = round(((last_close - float(prev_day['Close'])) / float(prev_day['Close'])) * 100, 2)
-        dist_to_r1 = round(((pivots["R1"] - last_close) / last_close) * 100, 2)
-        dist_from_pivot = round(((last_close - pivots["P"]) / pivots["P"]) * 100, 2)
-        rsi_val = round(float(curr_bar['RSI']), 1) if pd.notna(curr_bar['RSI']) else 50.0
-        
-        vol_curr = float(curr_bar['Volume'])
-        vol_avg = float(curr_bar['Vol_Avg10']) if pd.notna(curr_bar['Vol_Avg10']) and curr_bar['Vol_Avg10'] > 0 else vol_curr
+        if not _is_finite(last_close) or last_close <= 0:
+            skipped_tickers.append(f"{ticker.replace('.CA', '')} ({name})")
+            continue
+
+        active_source = src_used
+        hist_dict[ticker] = df_intra
+
+        last_bar_time = df_intra.tail(1).index.strftime("%Y-%m-%d %H:%M").tolist().pop()
+
+        pivots = calculate_pivots(prev_day['High'], prev_day['Low'], prev_day['Close'], pivot_method)
+        prev_close = float(prev_day['Close'])
+        change_pct = round(((last_close - prev_close) / prev_close) * 100, 2) if prev_close > 0 else 0.0
+        dist_to_r1 = round(((pivots["R1"] - last_close) / last_close) * 100, 2) if last_close > 0 else 0.0
+        dist_from_pivot = (round(((last_close - pivots["P"]) / pivots["P"]) * 100, 2)
+                           if _is_finite(pivots["P"]) and pivots["P"] > 0 else 0.0)
+        rsi_val = round(float(curr_bar['RSI']), 1) if _is_finite(curr_bar['RSI']) else 50.0
+
+        vol_curr = float(curr_bar['Volume']) if _is_finite(curr_bar['Volume']) else 0.0
+        vol_avg = float(curr_bar['Vol_Avg10']) if _is_finite(curr_bar['Vol_Avg10']) and curr_bar['Vol_Avg10'] > 0 else vol_curr
         vol_ratio = round(vol_curr / vol_avg, 2) if vol_avg > 0 else 1.0
         
         if vol_ratio >= 1.5:
@@ -572,7 +619,9 @@ for ticker, (name, df_intra, df_day, src_used, _fell_back) in raw_market_data.it
 
         bo_time, bo_diff = get_breakout_info(df_intra, pivots["P"], pivots["R1"])
 
-        median_value = float((df_day["Close"] * df_day["Volume"]).tail(20).median() or 0.0)
+        median_value = float((df_day["Close"] * df_day["Volume"]).tail(20).median())
+        if not _is_finite(median_value):
+            median_value = 0.0
         target_lvl = pivots["R1"] if last_close < pivots["R1"] else pivots["R2"]
         target_move = max(0.0, round(float(target_lvl) - last_close, 4))
         shares_n, pos_value = position_size(capital, risk_pct, median_value, last_close)
@@ -615,6 +664,8 @@ for ticker, (name, df_intra, df_day, src_used, _fell_back) in raw_market_data.it
             "حجم اليوم": "⚠️ صفر" if zero_vol else "",
             "ticker_full": ticker
         })
+    else:
+        skipped_tickers.append(f"{ticker.replace('.CA', '')} ({name})")
 
 df_summary = pd.DataFrame(summary_list)
 
@@ -625,8 +676,17 @@ _COL_ORDER = ["الرمز", "اسم الشركة", "آخر سعر", "صافي ا
 df_summary = df_summary[[c for c in _COL_ORDER if c in df_summary.columns]]
 
 if df_summary.empty:
-    st.error("تعذر تحميل البيانات. تأكد من الاتصال بالإنترنت والمحاولة مرة أخرى.")
+    st.error("تعذر تحميل أي سعر صالح من ياهو فاينانس دلوقتي — مفيش ولا سهم رجع بشمعة فيها سعر إغلاق رقمي. "
+             "ده معناه إن مصدر البيانات نفسه مش راجع أسعار في الوقت الحالي، مش مشكلة في جهازك. "
+             "جرّب زر «تحديث الأسعار» بعد شوية.")
+    if skipped_tickers:
+        st.caption("الأسهم اللي رجعت من غير سعر: " + "، ".join(skipped_tickers))
     st.stop()
+
+if skipped_tickers:
+    st.warning("⚠️ **متعذر حساب " + str(len(skipped_tickers)) + " سهم** — ياهو رجّع لهم بيانات فاضية أو غير رقمية "
+               "(مفيش سعر إغلاق صالح في آخر شمعة): " + "، ".join(skipped_tickers) +
+               ". باقي الأسهم محسوبة عادي تحت.")
 symbols_list = df_summary["الرمز"].tolist()
 first_symbol = get_first_item(symbols_list)
 
