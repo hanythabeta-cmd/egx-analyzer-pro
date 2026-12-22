@@ -293,6 +293,30 @@ def format_time_diff(dt_past, dt_now):
         parts.append(f"{mins} دقيقة")
     return "منذ " + " و ".join(parts)
 
+def _is_daily_index(index):
+    """شمعة يومية؟ (كل الشموع مختومة بمنتصف الليل، يعني مفيش ساعات في البيانات)"""
+    try:
+        stamps = pd.DatetimeIndex(index)
+        if len(stamps) == 0:
+            return False
+        if stamps.tz is not None:
+            stamps = stamps.tz_localize(None)
+        return bool((stamps == stamps.normalize()).all())
+    except Exception:
+        return False
+
+
+def _bars_since_text(n):
+    """عمر الاختراق بعدد الشموع اليومية، مش بدقايق وساعات."""
+    if n <= 0:
+        return "شمعة الاختراق هي آخر شمعة"
+    if n == 1:
+        return "منذ جلسة واحدة"
+    if n == 2:
+        return "منذ جلستين"
+    return f"منذ {n} جلسات"
+
+
 def get_breakout_info(df_intra, pivot_val, r1_val):
     if df_intra is None or len(df_intra) < 2:
         return "غير متاح", "غير متاح"
@@ -315,6 +339,14 @@ def get_breakout_info(df_intra, pivot_val, r1_val):
             
     if breakout_dt is not None:
         dt_clean = breakout_dt.tz_localize(None) if getattr(breakout_dt, "tzinfo", None) is not None else breakout_dt
+        if _is_daily_index(df_intra.index):
+            # شمعة يومية: وقتها مختوم بمنتصف الليل، فالساعات والدقايق اللي من الساعة دي
+            # مش وقت حقيقي للاختراق. الأصدق نعد الشموع (الجلسات) من شمعة الاختراق.
+            pos = int(df_intra.index.get_indexer([breakout_dt])[0])
+            dt_str = dt_clean.strftime("%Y-%m-%d")
+            diff_str = (_bars_since_text(len(df_intra) - 1 - pos) if pos >= 0
+                        else format_time_diff(dt_clean, now_local()))
+            return dt_str, diff_str
         dt_str = dt_clean.strftime("%Y-%m-%d %H:%M")
         diff_str = format_time_diff(dt_clean, now_local())
         return dt_str, diff_str
@@ -1031,7 +1063,7 @@ with tab2:
                 "صافي الهدف (جنيه)": m_row["صافي الهدف (جنيه)"],
                 "حركة الهدف (قرش)": m_row["حركة الهدف (قرش)"],
                 "توقيت شمعة الاختراق": m_row["توقيت الاختراق"],
-                "المدة من الاختراق": m_row["منذ الاختراق"],
+                "منذ شمعة الاختراق": m_row["منذ الاختراق"],
                 "حجم التداول": m_row["حجم التداول"],
                 "RSI": m_row["RSI"],
                 "الهدف اللحظي": target_lvl,
@@ -1041,6 +1073,8 @@ with tab2:
             })
         mom_df_clean = pd.DataFrame(mom_rows).reset_index(drop=True)
         render_interactive_table(mom_df_clean, "t0_mom_table", strategy_label=STRAT_BREAKOUT)
+        st.caption("عمود «منذ شمعة الاختراق» بيعد الشموع (الجلسات) من شمعة الاختراق لآخر شمعة مغلقة. "
+                   "«شمعة الاختراق هي آخر شمعة» معناها الاختراق حصل في آخر جلسة مغلقة، مش إن الصفقة شغالة من ساعات.")
 
     st.markdown("---")
 
@@ -1083,7 +1117,7 @@ with tab2:
                 "صافي الهدف (جنيه)": b_row["صافي الهدف (جنيه)"],
                 "حركة الهدف (قرش)": b_row["حركة الهدف (قرش)"],
                 "نقطة الارتكاز": b_row["Pivot"],
-                "البعد عن الارتكاز %": b_row["البعد عن الارتكاز %"],
+                "بعد السعر عن الارتكاز %": b_row["البعد عن الارتكاز %"],
                 "RSI": b_row["RSI"],
                 "الهدف (R1/R2)": target_b,
                 "المكسب المتوقع (سهم)": f"+{profit_amt} ج ({profit_pct}%)",
@@ -1092,6 +1126,8 @@ with tab2:
             })
         bounce_df_clean = pd.DataFrame(bounce_rows).reset_index(drop=True)
         render_interactive_table(bounce_df_clean, "t0_bounce_table", strategy_label=STRAT_BOUNCE)
+        st.caption("عمود «بعد السعر عن الارتكاز %» نسبة سعرية: 0.76 يعني السعر أعلى نقطة الارتكاز بـ 0.76%. "
+                   "ده مش مدة زمنية ولا ساعات.")
 
     st.markdown("---")
 
